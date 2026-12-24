@@ -265,6 +265,105 @@ namespace Jellyfin.Plugin.GrpcFfmpeg.Tests
         }
 
         [Fact]
+        public void KeepsTranscodingSessionsWhenMakingRoom()
+        {
+            var selector = Create();
+            selector.MaxSessions = 10;
+            // A stream served by one request: never seen again while it runs
+            var first = Select(selector, "stream");
+            _transcoding.Add("stream");
+            for (var i = 0; i < 50; i++)
+            {
+                _now += TimeSpan.FromSeconds(1);
+                Select(selector, "s" + i);
+            }
+
+            Assert.Equal(1, selector.TranscodingSessions(first!));
+            var assigned = 0;
+            selector.Assigned += (_, _, _) => assigned++;
+            Assert.Equal(first, Select(selector, "stream"));
+            Assert.Equal(0, assigned);
+        }
+
+        [Fact]
+        public void LooksUpTheMediaOnlyToDecideBetweenClasses()
+        {
+            var lookups = 0;
+            SessionClassSelector CreateCounting() => new(
+                () => _config,
+                _ => { lookups++; return null; },
+                id => _transcoding.Contains(id),
+                c => _unreachable.Contains(c.Name),
+                () => _now);
+
+            _config.DefaultHardwareClass = HardwareClassSettings.Auto;
+            Select(CreateCounting(), "a");
+            Assert.Equal(1, lookups);
+            _unreachable.Add("intel");
+            Select(CreateCounting(), "b");
+            _unreachable.Add("nvidia");
+            Select(CreateCounting(), "c");
+            _unreachable.Clear();
+            _config.DefaultHardwareClass = HardwareClassSettings.Alternate;
+            Select(CreateCounting(), "d");
+            Assert.Equal(1, lookups);
+        }
+
+        [Fact]
+        public void TrustsOnlyTheClientsOwnMarkers()
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                Assert.True(ClassHealth.IsTrusted("any", null));
+                return;
+            }
+
+            var directory = Directory.CreateTempSubdirectory("grpc-ffmpeg-test-").FullName;
+            try
+            {
+                var marker = Path.Combine(directory, "marker");
+                File.WriteAllText(marker, string.Empty);
+                File.SetUnixFileMode(marker, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                var user = CurrentUser(marker);
+                Assert.True(ClassHealth.IsTrusted(marker, user));
+                // Someone else's
+                Assert.False(ClassHealth.IsTrusted(marker, user + 1));
+                Assert.False(ClassHealth.IsTrusted(Path.Combine(directory, "missing"), user));
+                // A link to a file of the user's, which anyone can leave in a shared directory
+                var link = Path.Combine(directory, "link");
+                File.CreateSymbolicLink(link, marker);
+                Assert.False(ClassHealth.IsTrusted(link, user));
+                // Writable by others: anyone sets its time
+                File.SetUnixFileMode(marker, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.OtherWrite);
+                Assert.False(ClassHealth.IsTrusted(marker, user));
+                File.SetUnixFileMode(marker, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                // A directory others can write to, where they can replace the file: only a sticky one counts
+                File.SetUnixFileMode(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute | UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute);
+                Assert.False(ClassHealth.IsTrusted(marker, user));
+                File.SetUnixFileMode(directory, File.GetUnixFileMode(directory) | UnixFileMode.StickyBit);
+                Assert.True(ClassHealth.IsTrusted(marker, user));
+            }
+            finally
+            {
+                Directory.Delete(directory, true);
+            }
+        }
+
+        // The user the tests run as: the one whose marker is trusted
+        private static uint CurrentUser(string ownFile)
+        {
+            for (uint candidate = 0; candidate < 70000; candidate++)
+            {
+                if (ClassHealth.IsTrusted(ownFile, candidate))
+                {
+                    return candidate;
+                }
+            }
+
+            throw new InvalidOperationException("The test's own file is not trusted for any user");
+        }
+
+        [Fact]
         public void UnauthenticatedRequestsGetNoClassAndNoSession()
         {
             var selector = Create();
@@ -446,6 +545,13 @@ namespace Jellyfin.Plugin.GrpcFfmpeg.Tests
             _transcoding.Add("b");
             Assert.Null(late.Resolve());
             Assert.Equal(1, selector.Count);
+
+            // Nor is the ended request's authentication looked at again
+            var asked = 0;
+            var ended = new StreamRequest("c", Guid.NewGuid(), null, Array.Empty<string>(), selector, () => { asked++; return true; });
+            ended.Complete();
+            Assert.Null(ended.Resolve());
+            Assert.Equal(0, asked);
         }
     }
 }

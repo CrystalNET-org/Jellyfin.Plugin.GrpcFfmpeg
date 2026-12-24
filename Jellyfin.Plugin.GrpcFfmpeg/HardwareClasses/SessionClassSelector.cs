@@ -92,7 +92,7 @@ namespace Jellyfin.Plugin.GrpcFfmpeg.HardwareClasses
             }
 
             // Outside the lock, as it queries Jellyfin's database
-            var video = Policy(config) == HardwareClassSettings.Auto ? SafeSourceVideo(request) : null;
+            var video = NeedsSourceVideo(config) ? SafeSourceVideo(request) : null;
 
             HardwareClassSettings? chosen;
             string reason;
@@ -158,7 +158,16 @@ namespace Jellyfin.Plugin.GrpcFfmpeg.HardwareClasses
         }
 
         /// <summary>
-        /// Forgets the sessions not seen for the longest once there are too many.
+        /// Gets whether the choice depends on the source video: only the "auto" policy looks
+        /// at it, and only to decide between several classes.
+        /// </summary>
+        private bool NeedsSourceVideo(PluginConfiguration config) =>
+            Policy(config) == HardwareClassSettings.Auto && Usable(config).Count(c => !_isUnreachable(c)) > 1;
+
+        /// <summary>
+        /// Forgets the sessions not seen for the longest once there are too many. Never one
+        /// with a running transcode, which counts towards its class's load and must keep
+        /// its class: a stream served by a single request is not seen again while it runs.
         /// </summary>
         private void MakeRoom()
         {
@@ -167,7 +176,13 @@ namespace Jellyfin.Plugin.GrpcFfmpeg.HardwareClasses
                 return;
             }
 
-            foreach (var id in _sessions.OrderBy(pair => pair.Value.LastSeen).Take(Math.Max(1, MaxSessions / 10)).Select(pair => pair.Key).ToList())
+            var idle = _sessions
+                .OrderBy(pair => pair.Value.LastSeen)
+                .Select(pair => pair.Key)
+                .Where(id => !_isTranscoding(id))
+                .Take(Math.Max(1, MaxSessions / 10))
+                .ToList();
+            foreach (var id in idle)
             {
                 _sessions.TryRemove(id, out _);
             }

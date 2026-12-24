@@ -67,6 +67,7 @@ namespace Jellyfin.Plugin.GrpcFfmpeg.Controllers
                     || ((config.Enabled && config.EnableHardwareClasses) != HardwareClasses.HardwareClassContext.Active
                         && PluginServiceRegistrator.HardwareClassesUnavailable is null),
                 HardwareClassesActive = HardwareClasses.HardwareClassContext.Active,
+                HardwareClassesApplied = HardwareClasses.HardwareClassContext.Active && HardwareClasses.HardwareClassContext.RelayActive,
                 HardwareClassesUnavailable = PluginServiceRegistrator.HardwareClassesUnavailable,
                 ClassAddresses = Relay.ClassAddresses(config, HardwareClasses.HardwareClassContext.Active),
                 HardwareClasses = HardwareClassStatus(config),
@@ -122,7 +123,10 @@ namespace Jellyfin.Plugin.GrpcFfmpeg.Controllers
                 HardwareClasses.HardwareClassDiagnostics.HlsRequests,
                 ClassResolutions = HardwareClasses.HardwareClassDiagnostics.Resolutions,
                 HardwareClasses.HardwareClassDiagnostics.Errors,
-                Warnings = HardwareClasses.HardwareClassDiagnostics.Warnings(Relay.ClassAddresses(config, HardwareClasses.HardwareClassContext.Active) is not null, enabled, Transcoding),
+                // Without the relay no class is applied, and the counters say nothing
+                Warnings = HardwareClasses.HardwareClassContext.RelayActive
+                    ? HardwareClasses.HardwareClassDiagnostics.Warnings(Relay.ClassAddresses(config, HardwareClasses.HardwareClassContext.Active) is not null, enabled, Transcoding)
+                    : new List<string> { "Jellyfin does not run ffmpeg through the client (see the status above and the server log), so hardware classes are not applied." },
             };
         }
 

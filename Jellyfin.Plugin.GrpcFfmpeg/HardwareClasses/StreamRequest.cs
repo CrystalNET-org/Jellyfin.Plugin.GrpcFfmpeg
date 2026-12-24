@@ -17,7 +17,7 @@ namespace Jellyfin.Plugin.GrpcFfmpeg.HardwareClasses
     {
         private readonly object _lock = new();
         private readonly SessionClassSelector? _selector;
-        private volatile Func<bool>? _isAuthenticated;
+        private Func<bool>? _isAuthenticated;
         private bool _resolved;
         private volatile bool _completed;
         private HardwareClassSettings? _class;
@@ -54,9 +54,13 @@ namespace Jellyfin.Plugin.GrpcFfmpeg.HardwareClasses
         /// </summary>
         public void Complete()
         {
-            _completed = true;
-            // It reads the request's HttpContext, which must not be used from here on
-            _isAuthenticated = null;
+            // Under the lock, so no class is being chosen meanwhile: that reads the request's
+            // HttpContext, which must not be used from here on
+            lock (_lock)
+            {
+                _completed = true;
+                _isAuthenticated = null;
+            }
         }
 
         /// <summary>
@@ -71,6 +75,12 @@ namespace Jellyfin.Plugin.GrpcFfmpeg.HardwareClasses
 
             lock (_lock)
             {
+                if (_completed)
+                {
+                    // Ended while waiting for the lock
+                    return ResolveAfterRequest();
+                }
+
                 if (!_resolved)
                 {
                     try

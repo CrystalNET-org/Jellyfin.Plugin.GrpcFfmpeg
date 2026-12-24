@@ -64,7 +64,9 @@ namespace Jellyfin.Plugin.GrpcFfmpeg.HardwareClasses
         {
             try
             {
+                uint? userId = OperatingSystem.IsWindows() ? null : geteuid();
                 return MarkerPaths(hardwareClass.GrpcHost, hardwareClass.GrpcPort)
+                    .Where(path => IsTrusted(path, userId))
                     .Select(path => new FileInfo(path))
                     .Any(marker => marker.Exists && utcNow - marker.LastWriteTimeUtc < MarkerValidity);
             }
@@ -74,7 +76,71 @@ namespace Jellyfin.Plugin.GrpcFfmpeg.HardwareClasses
             }
         }
 
+        /// <summary>
+        /// Gets whether the marker is the client's own: the temp directory is shared, and a
+        /// marker anyone could leave or touch there would let them turn a class off. It
+        /// must be a regular file of Jellyfin's user that others cannot write to (so only
+        /// that user sets its time), not a second name of another file, in a directory that
+        /// is the user's own or, like /tmp, lets only the owner replace a file.
+        /// </summary>
+        /// <param name="path">The marker.</param>
+        /// <param name="userId">Jellyfin's user, null on Windows, where the temp directory is the user's own.</param>
+        public static bool IsTrusted(string path, uint? userId)
+        {
+            if (userId is null)
+            {
+                return true;
+            }
+
+            const uint TypeMask = 0xF000, RegularFile = 0x8000, Directory = 0x4000, Sticky = 0x200, OthersWrite = 0x12;
+            var directory = Path.GetDirectoryName(path);
+            if (directory is null || Status(path) is not { } file || Status(directory) is not { } parent)
+            {
+                return false;
+            }
+
+            return (file.Mode & TypeMask) == RegularFile
+                && file.UserId == userId
+                && file.Links == 1
+                && (file.Mode & OthersWrite) == 0
+                && (parent.Mode & TypeMask) == Directory
+                && ((parent.UserId == userId && (parent.Mode & OthersWrite) == 0) || (parent.Mode & Sticky) != 0);
+        }
+
+        /// <summary>
+        /// Gets the owner, mode and link count of the file itself (not of a link's target),
+        /// or null if it cannot be read.
+        /// </summary>
+        private static (uint UserId, uint Mode, uint Links)? Status(string path)
+        {
+            const int CurrentDirectory = -100, NoFollow = 0x100;
+            const uint BasicStats = 0x7ff;
+            // struct statx, the same on every architecture: nlink at 16, uid at 20, mode at 28
+            var buffer = Marshal.AllocHGlobal(256);
+            try
+            {
+                if (statx(CurrentDirectory, path, NoFollow, BasicStats, buffer) != 0)
+                {
+                    return null;
+                }
+
+                return ((uint)Marshal.ReadInt32(buffer, 20), (ushort)Marshal.ReadInt16(buffer, 28), (uint)Marshal.ReadInt32(buffer, 16));
+            }
+            catch (EntryPointNotFoundException)
+            {
+                // A C library without statx: nothing is trusted, and no class is skipped
+                return null;
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buffer);
+            }
+        }
+
         [DllImport("libc")]
         private static extern uint geteuid();
+
+        [DllImport("libc")]
+        private static extern int statx(int directory, [MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags, uint mask, IntPtr buffer);
     }
 }
