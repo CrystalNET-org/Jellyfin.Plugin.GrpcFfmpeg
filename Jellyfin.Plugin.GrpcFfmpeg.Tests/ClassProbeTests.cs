@@ -233,9 +233,40 @@ namespace Jellyfin.Plugin.GrpcFfmpeg.Tests
             var environment = SetupCheck.ClassEnvironment(_config.NvidiaClass);
             Assert.Equal("fd00::1", environment["GRPC_HOST"]);
             Assert.Equal("50051", environment["GRPC_PORT"]);
-            // Empty values override the client's config file
-            Assert.Equal(string.Empty, environment["CLASS_ADDRESSES"]);
-            Assert.Equal(string.Empty, environment["LOG_FILE"]);
+
+            // The command runs without the client's config file and without what Jellyfin's
+            // environment sets: an empty variable would not hide the file's value in newer clients
+            var directory = Path.Combine(Path.GetTempPath(), "grpc-ffmpeg-test-" + Guid.NewGuid().ToString("N"));
+            var all = SetupCheck.ClientEnvironment(directory, new Dictionary<string, string>(environment) { ["AUTH_TOKEN"] = string.Empty, ["USE_SSL"] = "false" });
+            Assert.Equal(OperatingSystem.IsWindows() ? "NUL" : "/dev/null", all["GRPC_FFMPEG_CONFIG"]);
+            Assert.Equal("fd00::1", all["GRPC_HOST"]);
+            Assert.Equal("1", all["RETRIES"]);
+            foreach (var name in new[] { "CLASS_ADDRESSES", "LOG_FILE", "FALLBACK_DIR", "AUTH_TOKEN", "CERTIFICATE_PATH" })
+            {
+                Assert.Null(all[name]);
+                Assert.Null(all["GRPC_FFMPEG_" + name]);
+            }
+
+            Assert.Null(all["GRPC_FFMPEG_GRPC_HOST"]);
+            Assert.DoesNotContain(all, pair => pair.Value == string.Empty);
+        }
+
+        [Fact]
+        public void TestCommandsFindARelativeCertificateBesideTheClient()
+        {
+            var directory = Directory.CreateTempSubdirectory("grpc-ffmpeg-test-").FullName;
+            try
+            {
+                File.WriteAllText(Path.Combine(directory, "ca.crt"), "x");
+                var found = SetupCheck.ClientEnvironment(directory, new Dictionary<string, string> { ["CERTIFICATE_PATH"] = "ca.crt" });
+                Assert.Equal(Path.Combine(directory, "ca.crt"), found["CERTIFICATE_PATH"]);
+                var missing = SetupCheck.ClientEnvironment(directory, new Dictionary<string, string> { ["CERTIFICATE_PATH"] = "other.crt" });
+                Assert.Equal("other.crt", missing["CERTIFICATE_PATH"]);
+            }
+            finally
+            {
+                Directory.Delete(directory, true);
+            }
         }
     }
 }

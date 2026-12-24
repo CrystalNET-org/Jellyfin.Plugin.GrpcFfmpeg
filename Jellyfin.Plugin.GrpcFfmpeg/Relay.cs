@@ -192,7 +192,8 @@ namespace Jellyfin.Plugin.GrpcFfmpeg
 
         /// <summary>
         /// Writes the file unless it already has this content. The new file is moved
-        /// into place, so running copies of the old binary are not affected.
+        /// into place, so running copies of the old binary are not affected. Windows does
+        /// not replace a running binary, but lets it be renamed: it is moved aside there.
         /// </summary>
         private static bool WriteIfChanged(string path, byte[] content, UnixFileMode mode = (UnixFileMode)0b111_101_101)
         {
@@ -229,7 +230,17 @@ namespace Jellyfin.Plugin.GrpcFfmpeg
                 File.SetUnixFileMode(temporary, mode);
             }
 
-            File.Move(temporary, path, overwrite: true);
+            try
+            {
+                File.Move(temporary, path, overwrite: true);
+            }
+            catch (Exception ex) when (OperatingSystem.IsWindows() && ex is IOException or UnauthorizedAccessException)
+            {
+                // In use, e.g. by a running transcode
+                File.Move(path, path + ".old", overwrite: true);
+                File.Move(temporary, path);
+            }
+
             return true;
         }
 

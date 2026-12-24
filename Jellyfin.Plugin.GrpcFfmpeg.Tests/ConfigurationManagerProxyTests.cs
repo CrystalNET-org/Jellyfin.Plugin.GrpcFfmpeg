@@ -182,6 +182,23 @@ namespace Jellyfin.Plugin.GrpcFfmpeg.Tests
             config.NvidiaClass.Enabled = true;
             var selector = new SessionClassSelector(() => config);
             var proxy = ConfigurationManagerProxy.Create(_inner.Object, () => HardwareClassContext.Current);
+            HardwareClassContext.RelayActive = true;
+            try
+            {
+                await Flows();
+                // No class while Jellyfin runs its own ffmpeg: it may not have the class's GPU
+                HardwareClassContext.RelayActive = false;
+                HardwareClassContext.Request = new StreamRequest("c", null, null, Array.Empty<string>(), selector);
+                Assert.Equal(HardwareAccelerationType.none, proxy.GetEncodingOptions().HardwareAccelerationType);
+            }
+            finally
+            {
+                HardwareClassContext.RelayActive = false;
+                HardwareClassContext.Request = null;
+            }
+
+            async Task Flows()
+            {
 
             async Task<HardwareAccelerationType> Request(string? sessionId)
             {
@@ -198,6 +215,7 @@ namespace Jellyfin.Plugin.GrpcFfmpeg.Tests
             Assert.Equal(HardwareAccelerationType.none, results[2]);
             // Not leaked into the caller's flow
             Assert.Null(HardwareClassContext.Request);
+            }
         }
     }
 }

@@ -75,7 +75,7 @@ namespace Jellyfin.Plugin.GrpcFfmpeg.HardwareClasses
                 copy.QsvDevice = hardwareClass.Device.Trim();
             }
 
-            copy.HardwareDecodingCodecs = (string[])hardwareClass.HardwareDecodingCodecs.Clone();
+            copy.HardwareDecodingCodecs = (string[]?)hardwareClass.HardwareDecodingCodecs?.Clone() ?? Array.Empty<string>();
             copy.EnableDecodingColorDepth10Hevc = hardwareClass.EnableDecodingColorDepth10Hevc;
             copy.EnableDecodingColorDepth10Vp9 = hardwareClass.EnableDecodingColorDepth10Vp9;
             copy.EnableHardwareEncoding = true;

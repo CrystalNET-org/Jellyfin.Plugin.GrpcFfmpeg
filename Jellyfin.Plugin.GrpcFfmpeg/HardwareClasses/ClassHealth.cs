@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Text;
 using Jellyfin.Plugin.GrpcFfmpeg.Configuration;
 
@@ -14,9 +15,9 @@ namespace Jellyfin.Plugin.GrpcFfmpeg.HardwareClasses
         public static readonly TimeSpan MarkerValidity = TimeSpan.FromMinutes(5);
 
         /// <summary>
-        /// Gets the client's marker path for the address, named as the client names it.
+        /// Gets the marker's file name for the address, named as the client names it.
         /// </summary>
-        public static string MarkerPath(string host, int port)
+        public static string MarkerName(string host, int port)
         {
             // The client stores IPv6 hosts without brackets
             var address = new StringBuilder();
@@ -25,20 +26,55 @@ namespace Jellyfin.Plugin.GrpcFfmpeg.HardwareClasses
                 address.Append(char.IsAsciiLetterOrDigit(c) || c == '.' || c == '-' ? c : '_');
             }
 
-            return Path.Combine(Path.GetTempPath(), "grpc-ffmpeg-unreachable-" + address);
+            return "grpc-ffmpeg-unreachable-" + address;
+        }
+
+        /// <summary>
+        /// Gets the directories the client keeps its markers in, as it runs with Jellyfin's
+        /// environment: clients from 8.1.3-8.5 use a directory of the user's own
+        /// ($XDG_RUNTIME_DIR/grpc-ffmpeg, or grpc-ffmpeg-&lt;uid&gt; in the temp directory;
+        /// the temp directory itself on Windows), older ones the temp directory.
+        /// </summary>
+        public static IReadOnlyList<string> MarkerDirectories(string? runtimeDirectory, string tempDirectory, uint? userId)
+        {
+            var directories = new List<string>();
+            if (userId is not null)
+            {
+                directories.Add(string.IsNullOrEmpty(runtimeDirectory)
+                    ? Path.Combine(tempDirectory, FormattableString.Invariant($"grpc-ffmpeg-{userId}"))
+                    : Path.Combine(runtimeDirectory, "grpc-ffmpeg"));
+            }
+
+            directories.Add(tempDirectory);
+            return directories;
+        }
+
+        /// <summary>
+        /// Gets the paths the client's marker for the address may be at.
+        /// </summary>
+        public static IEnumerable<string> MarkerPaths(string host, int port)
+        {
+            var name = MarkerName(host, port);
+            uint? userId = OperatingSystem.IsWindows() ? null : geteuid();
+            return MarkerDirectories(Environment.GetEnvironmentVariable("XDG_RUNTIME_DIR"), Path.GetTempPath(), userId)
+                .Select(directory => Path.Combine(directory, name));
         }
 
         public static bool IsUnreachable(HardwareClassSettings hardwareClass, DateTime utcNow)
         {
             try
             {
-                var marker = new FileInfo(MarkerPath(hardwareClass.GrpcHost, hardwareClass.GrpcPort));
-                return marker.Exists && utcNow - marker.LastWriteTimeUtc < MarkerValidity;
+                return MarkerPaths(hardwareClass.GrpcHost, hardwareClass.GrpcPort)
+                    .Select(path => new FileInfo(path))
+                    .Any(marker => marker.Exists && utcNow - marker.LastWriteTimeUtc < MarkerValidity);
             }
             catch (Exception)
             {
                 return false;
             }
         }
+
+        [DllImport("libc")]
+        private static extern uint geteuid();
     }
 }

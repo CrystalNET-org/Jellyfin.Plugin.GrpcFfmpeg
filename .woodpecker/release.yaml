@@ -19,6 +19,8 @@ steps:
     environment:
       TARGET_ABI: "10.11.0.0"
     commands:
+      # Any tag starts this pipeline: only release tags are built and published
+      - echo "$${CI_COMMIT_TAG}" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+$' || { echo "$${CI_COMMIT_TAG} is not a release tag (<major>.<minor>.<patch>)"; exit 1; }
       - apt-get update && apt-get install -y --no-install-recommends zip
       - VERSION="$${CI_COMMIT_TAG#v}.0"
       - dotnet build -c Release -p:Version=$VERSION Jellyfin.Plugin.GrpcFfmpeg/Jellyfin.Plugin.GrpcFfmpeg.csproj

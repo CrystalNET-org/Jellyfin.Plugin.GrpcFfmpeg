@@ -26,6 +26,12 @@ namespace Jellyfin.Plugin.GrpcFfmpeg
             "FALLBACK_DIR", "RETRIES", "CONNECT_TIMEOUT", "LOG_FILE", "CLASS_ADDRESSES",
         };
 
+        /// <summary>Prefix newer clients accept in front of each setting's variable.</summary>
+        public const string ClientEnvironmentPrefix = "GRPC_FFMPEG_";
+
+        /// <summary>The variable that names the client's config file.</summary>
+        public const string ConfigFileVariable = "GRPC_FFMPEG_CONFIG";
+
         private static readonly TimeSpan _commandTimeout = TimeSpan.FromSeconds(30);
 
         // 1x1 PNG, copied by the workers to check a directory
@@ -62,7 +68,11 @@ namespace Jellyfin.Plugin.GrpcFfmpeg
         /// Gets the client settings set in Jellyfin's environment.
         /// </summary>
         public static List<string> OverridingEnvironmentVariables() =>
-            ClientEnvironmentVariables.Where(name => !string.IsNullOrEmpty(Environment.GetEnvironmentVariable(name))).ToList();
+            ClientEnvironmentVariables
+                // Newer clients also read each setting with this prefix, which then wins
+                .SelectMany(name => name == ConfigFileVariable ? new[] { name } : new[] { ClientEnvironmentPrefix + name, name })
+                .Where(name => !string.IsNullOrEmpty(Environment.GetEnvironmentVariable(name)))
+                .ToList();
 
         /// <summary>
         /// Tests the default workers: everything that does not use a hardware class.
@@ -113,7 +123,7 @@ namespace Jellyfin.Plugin.GrpcFfmpeg
                 return null;
             }
 
-            var local = await RunAsync(localFfmpeg, new[] { "-hide_banner", "-version" }, new Dictionary<string, string>()).ConfigureAwait(false);
+            var local = await RunAsync(localFfmpeg, new[] { "-hide_banner", "-version" }, new Dictionary<string, string?>()).ConfigureAwait(false);
             var localMajor = local.ExitCode == 0 ? MajorVersion(local.Output) : null;
             if (localMajor is null || localMajor == workerMajor)
             {
@@ -296,14 +306,14 @@ namespace Jellyfin.Plugin.GrpcFfmpeg
         /// <summary>
         /// Gets the client settings that send every command to the class's workers: the
         /// probe and check commands have no hardware arguments, or must not be routed by them.
-        /// They stay out of the activity log, whose lines count how commands were routed.
+        /// Test commands run without CLASS_ADDRESSES and LOG_FILE (see
+        /// <see cref="ClientEnvironment"/>), so they are not routed by class and stay out of
+        /// the activity log, whose lines count how commands were routed.
         /// </summary>
         public static Dictionary<string, string> ClassEnvironment(HardwareClassSettings hardwareClass) => new()
         {
             ["GRPC_HOST"] = hardwareClass.GrpcHost.Trim().Trim('[', ']'),
             ["GRPC_PORT"] = hardwareClass.GrpcPort.ToString(CultureInfo.InvariantCulture),
-            ["CLASS_ADDRESSES"] = string.Empty,
-            ["LOG_FILE"] = string.Empty,
         };
 
         /// <summary>
@@ -327,13 +337,44 @@ namespace Jellyfin.Plugin.GrpcFfmpeg
         public static Task<CommandResult> RunClientAsync(string deployDirectory, string name, IEnumerable<string> arguments, Dictionary<string, string>? environment = null, byte[]? stdin = null)
         {
             var path = Path.Combine(deployDirectory, name + (OperatingSystem.IsWindows() ? ".exe" : string.Empty));
-            var settings = new Dictionary<string, string> { ["FALLBACK_DIR"] = string.Empty, ["RETRIES"] = "1" };
-            foreach (var (key, value) in environment ?? new Dictionary<string, string>())
+            return RunAsync(path, arguments, ClientEnvironment(deployDirectory, environment), stdin);
+        }
+
+        /// <summary>
+        /// Gets the complete environment settings of a test command: every client setting,
+        /// with null for those the command must run without.
+        /// </summary>
+        /// <remarks>
+        /// The client's config file is replaced by an empty one, so only what is given here
+        /// applies: no fallback, no activity log, no routing by class. An empty variable does
+        /// not do that: newer clients (8.1.3-8.5) take the config file's value then. Variables
+        /// in Jellyfin's own environment are removed for the same reason, in both spellings.
+        /// </remarks>
+        public static Dictionary<string, string?> ClientEnvironment(string deployDirectory, Dictionary<string, string>? environment)
+        {
+            var settings = new Dictionary<string, string?>();
+            foreach (var name in ClientEnvironmentVariables.Where(name => name != ConfigFileVariable))
             {
-                settings[key] = value;
+                settings[name] = null;
+                settings[ClientEnvironmentPrefix + name] = null;
             }
 
-            return RunAsync(path, arguments, settings, stdin);
+            settings[ConfigFileVariable] = OperatingSystem.IsWindows() ? "NUL" : "/dev/null";
+            settings["RETRIES"] = "1";
+            foreach (var (key, value) in environment ?? new Dictionary<string, string>())
+            {
+                settings[key] = string.IsNullOrEmpty(value) ? null : value;
+            }
+
+            // Without its config file, the client no longer finds a relative certificate beside it
+            var certificate = settings["CERTIFICATE_PATH"] ?? "server.crt";
+            var beside = Path.Combine(deployDirectory, certificate);
+            if (!Path.IsPathRooted(certificate) && File.Exists(beside))
+            {
+                settings["CERTIFICATE_PATH"] = beside;
+            }
+
+            return settings;
         }
 
         /// <summary>
@@ -366,7 +407,7 @@ namespace Jellyfin.Plugin.GrpcFfmpeg
             return RunClientAsync(_deployDirectory, name, arguments, settings, stdin);
         }
 
-        private static async Task<CommandResult> RunAsync(string path, IEnumerable<string> arguments, Dictionary<string, string> environment, byte[]? stdin = null)
+        private static async Task<CommandResult> RunAsync(string path, IEnumerable<string> arguments, Dictionary<string, string?> environment, byte[]? stdin = null)
         {
             var startInfo = new ProcessStartInfo(path)
             {
@@ -382,7 +423,14 @@ namespace Jellyfin.Plugin.GrpcFfmpeg
 
             foreach (var (key, value) in environment)
             {
-                startInfo.Environment[key] = value;
+                if (value is null)
+                {
+                    startInfo.Environment.Remove(key);
+                }
+                else
+                {
+                    startInfo.Environment[key] = value;
+                }
             }
 
             using var process = Process.Start(startInfo)!;
@@ -398,7 +446,15 @@ namespace Jellyfin.Plugin.GrpcFfmpeg
             }
             catch (OperationCanceledException)
             {
-                process.Kill(entireProcessTree: true);
+                try
+                {
+                    process.Kill(entireProcessTree: true);
+                }
+                catch (InvalidOperationException)
+                {
+                    // Exited just now
+                }
+
                 return new CommandResult(-1, string.Empty, $"No answer within {_commandTimeout.TotalSeconds} seconds");
             }
 

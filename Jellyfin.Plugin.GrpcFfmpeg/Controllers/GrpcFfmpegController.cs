@@ -70,7 +70,12 @@ namespace Jellyfin.Plugin.GrpcFfmpeg.Controllers
                 HardwareClassesUnavailable = PluginServiceRegistrator.HardwareClassesUnavailable,
                 ClassAddresses = Relay.ClassAddresses(config, HardwareClasses.HardwareClassContext.Active),
                 HardwareClasses = HardwareClassStatus(config),
-                ClassChecks = config.HardwareClasses().Select(c => new { c.Name, Check = HardwareClasses.ClassProbe.Latest(c.Name) }),
+                // Only of the saved workers: Test may have checked other, unsaved ones
+                ClassChecks = config.HardwareClasses().Select(c => new
+                {
+                    c.Name,
+                    Check = HardwareClasses.ClassProbe.Latest(c.Name) is { } latest && latest.Address == c.Address ? latest : null,
+                }),
                 plugin.FallbackDirectory,
                 OverridingEnvironmentVariables = SetupCheck.OverridingEnvironmentVariables(),
                 Fallback = ActivityConsole.ActiveFallback(),

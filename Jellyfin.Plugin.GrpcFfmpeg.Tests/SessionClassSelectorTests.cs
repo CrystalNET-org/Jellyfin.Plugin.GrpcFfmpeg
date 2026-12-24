@@ -208,9 +208,83 @@ namespace Jellyfin.Plugin.GrpcFfmpeg.Tests
             var selector = Create();
             Assert.Equal("nvidia", Select(selector, "a"));
             Assert.Equal("nvidia", Select(selector, "b"));
-            // All unreachable: still assigns one
+            // All unreachable: Jellyfin's settings, which the default workers or the local ffmpeg can run
             _unreachable.Add("nvidia");
-            Assert.NotNull(Select(selector, "c"));
+            Assert.Null(Select(selector, "c"));
+            // Until a class is back
+            _unreachable.Remove("intel");
+            Assert.Equal("intel", Select(selector, "c"));
+        }
+
+        [Fact]
+        public void NoPolicyChoosesAnUnreachableClass()
+        {
+            _unreachable.Add("intel");
+            var selector = Create();
+            Assert.Equal("nvidia", Select(selector, "a"));
+            Assert.Equal("nvidia", Select(selector, "b"));
+            _config.DefaultHardwareClass = "intel";
+            Assert.Null(Select(selector, "c"));
+            _config.DefaultHardwareClass = "nvidia";
+            Assert.Equal("nvidia", Select(selector, "d"));
+        }
+
+        [Fact]
+        public void ReportsASessionWithoutUsableClassOnce()
+        {
+            _config.DefaultHardwareClass = HardwareClassSettings.Auto;
+            var selector = Create();
+            var assigned = new List<string>();
+            selector.Assigned += (id, c, _) => assigned.Add(id + "=" + c?.Name);
+            Select(selector, "a");
+            _unreachable.Add("intel");
+            _unreachable.Add("nvidia");
+            Select(selector, "a");
+            Select(selector, "a");
+            Select(selector, "a");
+            Assert.Equal(new[] { "a=intel", "a=" }, assigned);
+        }
+
+        [Fact]
+        public void RemembersALimitedNumberOfSessions()
+        {
+            var selector = Create();
+            selector.MaxSessions = 20;
+            for (var i = 0; i < 100; i++)
+            {
+                _now += TimeSpan.FromSeconds(1);
+                Select(selector, "s" + i);
+            }
+
+            Assert.InRange(selector.Count, 1, 20);
+            // The latest ones are kept
+            var assigned = 0;
+            selector.Assigned += (_, _, _) => assigned++;
+            Select(selector, "s99");
+            Assert.Equal(0, assigned);
+        }
+
+        [Fact]
+        public void UnauthenticatedRequestsGetNoClassAndNoSession()
+        {
+            var selector = Create();
+            var authenticated = false;
+            var request = new StreamRequest("a", Guid.NewGuid(), null, Array.Empty<string>(), selector, () => authenticated);
+            Assert.Null(request.Resolve());
+            Assert.Equal(0, selector.Count);
+            // Jellyfin authenticates further down the pipeline
+            authenticated = true;
+            Assert.Equal("intel", request.Resolve()?.Name);
+            Assert.Equal(1, selector.Count);
+        }
+
+        [Fact]
+        public void ClassWithoutDecodingCodecsDecodesNothing()
+        {
+            _config.IntelClass.HardwareDecodingCodecs = null!;
+            Assert.False(SessionClassSelector.CanDecode(_config.IntelClass, new SourceVideo("h264", 8)));
+            var options = ConfigurationManagerProxy.WithClass(new MediaBrowser.Model.Configuration.EncodingOptions(), _config.IntelClass);
+            Assert.Empty(options.HardwareDecodingCodecs);
         }
 
         [Fact]
@@ -250,7 +324,8 @@ namespace Jellyfin.Plugin.GrpcFfmpeg.Tests
         [InlineData("/Videos/2c3cd9f4b7e24e5f9e7a6b9c1d2e3f40/main.m3u8", "?PlaySessionId=abc&VideoCodec=hevc,h264", "abc")]
         [InlineData("/videos/2c3cd9f4b7e24e5f9e7a6b9c1d2e3f40/hls1/main/12.mp4", "?playSessionId=abc", "abc")]
         [InlineData("/jellyfin/Videos/2c3cd9f4b7e24e5f9e7a6b9c1d2e3f40/stream.mkv", "?PlaySessionId=abc", "abc")]
-        [InlineData("/Audio/2c3cd9f4b7e24e5f9e7a6b9c1d2e3f40/universal", "?PlaySessionId=abc", "abc")]
+        // Audio never uses a GPU, and must not count as a class's load
+        [InlineData("/Audio/2c3cd9f4b7e24e5f9e7a6b9c1d2e3f40/universal", "?PlaySessionId=abc", null)]
         [InlineData("/Videos/2c3cd9f4b7e24e5f9e7a6b9c1d2e3f40/main.m3u8", "?VideoCodec=h264", null)]
         [InlineData("/Items/2c3cd9f4b7e24e5f9e7a6b9c1d2e3f40/PlaybackInfo", "?PlaySessionId=abc", null)]
         [InlineData("/Sessions/Playing", "?PlaySessionId=abc", null)]
@@ -281,8 +356,12 @@ namespace Jellyfin.Plugin.GrpcFfmpeg.Tests
         public void MarkerPathMatchesClient()
         {
             // The client sanitizes "host_port": letters, digits, '.' and '-' stay, the rest becomes '_'
-            Assert.Equal(Path.Combine(Path.GetTempPath(), "grpc-ffmpeg-unreachable-workers-nvidia.lan_50051"), ClassHealth.MarkerPath("workers-nvidia.lan", 50051));
-            Assert.Equal(Path.Combine(Path.GetTempPath(), "grpc-ffmpeg-unreachable-fd00__1_50051"), ClassHealth.MarkerPath("[fd00::1]", 50051));
+            Assert.Equal("grpc-ffmpeg-unreachable-workers-nvidia.lan_50051", ClassHealth.MarkerName("workers-nvidia.lan", 50051));
+            Assert.Equal("grpc-ffmpeg-unreachable-fd00__1_50051", ClassHealth.MarkerName("[fd00::1]", 50051));
+            // Clients from 8.1.3-8.5 keep it in a directory of the user's own, older ones in the temp directory
+            Assert.Equal(new[] { Path.Combine("/run/user/1000", "grpc-ffmpeg"), "/tmp" }, ClassHealth.MarkerDirectories("/run/user/1000", "/tmp", 1000));
+            Assert.Equal(new[] { Path.Combine("/tmp", "grpc-ffmpeg-1000"), "/tmp" }, ClassHealth.MarkerDirectories(null, "/tmp", 1000));
+            Assert.Equal(new[] { "/tmp" }, ClassHealth.MarkerDirectories("/ignored", "/tmp", null));
         }
 
         [Fact]

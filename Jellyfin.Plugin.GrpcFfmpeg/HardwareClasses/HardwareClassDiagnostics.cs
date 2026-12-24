@@ -96,7 +96,7 @@ namespace Jellyfin.Plugin.GrpcFfmpeg.HardwareClasses
             {
                 warnings.Add(string.Format(
                     CultureInfo.InvariantCulture,
-                    "Jellyfin read no transcoding settings during {0} HLS requests, so hardware classes have no effect with this Jellyfin version.",
+                    "Jellyfin read no transcoding settings for an authenticated request during {0} HLS requests, so hardware classes have no effect with this Jellyfin version.",
                     HlsRequests));
             }
 

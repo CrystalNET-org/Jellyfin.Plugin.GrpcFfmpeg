@@ -21,6 +21,14 @@ namespace Jellyfin.Plugin.GrpcFfmpeg.HardwareClasses
         /// </summary>
         public static bool Active { get; set; }
 
+        /// <summary>
+        /// Gets or sets a value indicating whether Jellyfin runs ffmpeg through the client.
+        /// Without it (the client could not be deployed, or there is none for the platform)
+        /// no class applies: its hardware settings would reach Jellyfin's own ffmpeg, on a
+        /// host that may not have that GPU.
+        /// </summary>
+        public static bool RelayActive { get; set; }
+
         public static StreamRequest? Request
         {
             get => _request.Value;
@@ -30,6 +38,6 @@ namespace Jellyfin.Plugin.GrpcFfmpeg.HardwareClasses
         /// <summary>
         /// Gets the class of the current request's session, choosing it on first use.
         /// </summary>
-        public static HardwareClassSettings? Current => _request.Value?.Resolve();
+        public static HardwareClassSettings? Current => RelayActive ? _request.Value?.Resolve() : null;
     }
 }

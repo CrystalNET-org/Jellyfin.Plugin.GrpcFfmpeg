@@ -15,8 +15,9 @@ namespace Jellyfin.Plugin.GrpcFfmpeg.HardwareClasses
     /// so seeks and later segment requests run on the same kind of GPU.
     /// </summary>
     /// <remarks>
-    /// The "auto" policy considers, in this order: classes whose workers are not known to
-    /// be unreachable; classes that can decode the source video in hardware (if any can);
+    /// No policy chooses a class whose workers are known to be unreachable; without a
+    /// reachable one the session uses Jellyfin's settings. The "auto" policy then
+    /// considers, in this order: classes that can decode the source video in hardware (if any can);
     /// the lowest load (running transcodes per weight); classes that can encode the codec
     /// the client prefers; and finally takes turns.
     /// </remarks>
@@ -63,6 +64,12 @@ namespace Jellyfin.Plugin.GrpcFfmpeg.HardwareClasses
         public int Count => _sessions.Count;
 
         /// <summary>
+        /// Gets or sets the number of sessions remembered at most; the ones not seen for the
+        /// longest are forgotten beyond it.
+        /// </summary>
+        public int MaxSessions { get; set; } = 10_000;
+
+        /// <summary>
         /// Gets the class of the request's session, choosing one for a new session.
         /// </summary>
         /// <returns>The class, or null to use Jellyfin's own settings.</returns>
@@ -76,42 +83,94 @@ namespace Jellyfin.Plugin.GrpcFfmpeg.HardwareClasses
 
             var now = _now();
             PurgeExpired(now);
+            lock (_lock)
+            {
+                if (TryKeep(config, request, now, out var kept))
+                {
+                    return kept;
+                }
+            }
+
+            // Outside the lock, as it queries Jellyfin's database
+            var video = Policy(config) == HardwareClassSettings.Auto ? SafeSourceVideo(request) : null;
 
             HardwareClassSettings? chosen;
             string reason;
             lock (_lock)
             {
-                _sessions.TryGetValue(request.PlaySessionId, out var existing);
-                if (existing is { ClassName: null })
+                // Another request of the session may have chosen meanwhile
+                if (TryKeep(config, request, now, out var kept))
                 {
-                    // Jellyfin's settings, e.g. as no class was usable: choose again once
-                    // nothing runs for the session, as a class may be usable by now
-                    (chosen, reason) = _isTranscoding(request.PlaySessionId) ? (null, string.Empty) : Choose(config, request, now);
-                    if (chosen is null)
-                    {
-                        _sessions[request.PlaySessionId] = existing with { LastSeen = now };
-                        return null;
-                    }
-                }
-                else
-                {
-                    var current = existing is null ? null : Usable(config).FirstOrDefault(c => c.Name == existing.ClassName);
-                    // Keep the class unless its workers went down and nothing is running
-                    // for the session, i.e. it is starting over (or its transcode failed)
-                    if (current is not null && !(_isUnreachable(current) && !_isTranscoding(request.PlaySessionId)))
-                    {
-                        _sessions[request.PlaySessionId] = existing! with { LastSeen = now };
-                        return current;
-                    }
-
-                    (chosen, reason) = Choose(config, request, now);
+                    return kept;
                 }
 
+                (chosen, reason) = Choose(config, request, video);
+                if (_sessions.TryGetValue(request.PlaySessionId, out var existing) && existing.ClassName == chosen?.Name)
+                {
+                    // Nothing changed, e.g. still no usable class: not a new assignment
+                    _sessions[request.PlaySessionId] = existing with { LastSeen = now };
+                    return chosen;
+                }
+
+                MakeRoom();
                 _sessions[request.PlaySessionId] = new Assignment(chosen?.Name, now, now);
             }
 
             Assigned?.Invoke(request.PlaySessionId, chosen, reason);
             return chosen;
+        }
+
+        /// <summary>
+        /// Gets whether the session keeps what it has, and what that is.
+        /// </summary>
+        private bool TryKeep(PluginConfiguration config, StreamRequest request, DateTime now, out HardwareClassSettings? kept)
+        {
+            kept = null;
+            if (!_sessions.TryGetValue(request.PlaySessionId, out var existing))
+            {
+                return false;
+            }
+
+            if (existing.ClassName is null)
+            {
+                // Jellyfin's settings, e.g. as no class was usable: choose again once
+                // nothing runs for the session, as a class may be usable by now
+                if (!_isTranscoding(request.PlaySessionId))
+                {
+                    return false;
+                }
+            }
+            else
+            {
+                var current = Usable(config).FirstOrDefault(c => c.Name == existing.ClassName);
+                // Keep the class unless its workers went down and nothing is running
+                // for the session, i.e. it is starting over (or its transcode failed)
+                if (current is null || (_isUnreachable(current) && !_isTranscoding(request.PlaySessionId)))
+                {
+                    return false;
+                }
+
+                kept = current;
+            }
+
+            _sessions[request.PlaySessionId] = existing with { LastSeen = now };
+            return true;
+        }
+
+        /// <summary>
+        /// Forgets the sessions not seen for the longest once there are too many.
+        /// </summary>
+        private void MakeRoom()
+        {
+            if (_sessions.Count < MaxSessions)
+            {
+                return;
+            }
+
+            foreach (var id in _sessions.OrderBy(pair => pair.Value.LastSeen).Take(Math.Max(1, MaxSessions / 10)).Select(pair => pair.Key).ToList())
+            {
+                _sessions.TryRemove(id, out _);
+            }
         }
 
         /// <summary>
@@ -141,7 +200,7 @@ namespace Jellyfin.Plugin.GrpcFfmpeg.HardwareClasses
         public static bool CanDecode(HardwareClassSettings hardwareClass, SourceVideo video)
         {
             var codec = video.Codec.ToLowerInvariant();
-            if (!hardwareClass.HardwareDecodingCodecs.Contains(codec, StringComparer.OrdinalIgnoreCase))
+            if (hardwareClass.HardwareDecodingCodecs?.Contains(codec, StringComparer.OrdinalIgnoreCase) != true)
             {
                 return false;
             }
@@ -179,37 +238,51 @@ namespace Jellyfin.Plugin.GrpcFfmpeg.HardwareClasses
         private static List<HardwareClassSettings> Usable(PluginConfiguration config) =>
             config.HardwareClasses().Where(c => c.Address is not null).ToList();
 
-        private (HardwareClassSettings? Class, string Reason) Choose(PluginConfiguration config, StreamRequest request, DateTime now)
+        private static string Policy(PluginConfiguration config) =>
+            config.DefaultHardwareClass?.Trim().ToLowerInvariant() ?? string.Empty;
+
+        /// <summary>
+        /// Chooses the class of a session. Classes whose workers are known to be unreachable
+        /// are never chosen, whatever the policy: their commands would fail, or run on the
+        /// local ffmpeg with hardware arguments for a GPU that is not there. Jellyfin's own
+        /// settings, which the default workers or the local ffmpeg can run, are used then.
+        /// </summary>
+        private (HardwareClassSettings? Class, string Reason) Choose(PluginConfiguration config, StreamRequest request, SourceVideo? video)
         {
             var usable = Usable(config);
-            var policy = config.DefaultHardwareClass?.Trim().ToLowerInvariant() ?? string.Empty;
+            var policy = Policy(config);
             if (usable.Count == 0 || policy.Length == 0)
             {
                 return (null, usable.Count == 0 ? "no class enabled" : "default policy");
             }
 
-            if (policy == HardwareClassSettings.Alternate)
-            {
-                return (usable[_turn++ % usable.Count], "taking turns");
-            }
-
-            if (policy != HardwareClassSettings.Auto)
+            var reachable = usable.Where(c => !_isUnreachable(c)).ToList();
+            if (policy != HardwareClassSettings.Alternate && policy != HardwareClassSettings.Auto)
             {
                 var fixedClass = usable.FirstOrDefault(c => c.Name == policy);
-                return (fixedClass, fixedClass is null ? "default class not enabled" : "default class");
+                return fixedClass is null ? (null, "default class not enabled")
+                    : reachable.Contains(fixedClass) ? (fixedClass, "default class")
+                    : (null, "default class unreachable");
+            }
+
+            if (reachable.Count == 0)
+            {
+                return (null, "all classes unreachable");
             }
 
             var reasons = new List<string>();
-            var candidates = usable;
-
-            var reachable = candidates.Where(c => !_isUnreachable(c)).ToList();
-            if (reachable.Count > 0 && reachable.Count < candidates.Count)
+            if (reachable.Count < usable.Count)
             {
-                reasons.Add("skipped unreachable " + string.Join("/", candidates.Except(reachable).Select(c => c.Name)));
-                candidates = reachable;
+                reasons.Add("skipped unreachable " + string.Join("/", usable.Except(reachable).Select(c => c.Name)));
             }
 
-            var video = SafeSourceVideo(request);
+            var candidates = reachable;
+            if (policy == HardwareClassSettings.Alternate)
+            {
+                reasons.Add("taking turns");
+                return (candidates[NextTurn(candidates.Count)], string.Join("; ", reasons));
+            }
+
             if (video is not null)
             {
                 var decoding = candidates.Where(c => CanDecode(c, video)).ToList();
@@ -240,7 +313,7 @@ namespace Jellyfin.Plugin.GrpcFfmpeg.HardwareClasses
                 }
             }
 
-            var chosen = candidates[_turn++ % candidates.Count];
+            var chosen = candidates[NextTurn(candidates.Count)];
             if (candidates.Count > 1)
             {
                 reasons.Add("taking turns");
@@ -249,6 +322,9 @@ namespace Jellyfin.Plugin.GrpcFfmpeg.HardwareClasses
             reasons.Add("load " + string.Join(", ", usable.Select(c => $"{c.Name} {Load(c.Name)}/{Math.Max(1, c.Weight)}")));
             return (chosen, string.Join("; ", reasons));
         }
+
+        // Unsigned, so it stays an index when the counter wraps around
+        private int NextTurn(int count) => (int)(unchecked((uint)_turn++) % (uint)count);
 
         private SourceVideo? SafeSourceVideo(StreamRequest request)
         {
