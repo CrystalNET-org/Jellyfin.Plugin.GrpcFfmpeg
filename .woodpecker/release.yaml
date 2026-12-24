@@ -66,6 +66,8 @@ steps:
       - apt-get update && apt-get install -y --no-install-recommends git ca-certificates
       - VERSION=$(sed -n 1p artifacts/release-info)
       - TIMESTAMP=$(sed -n 2p artifacts/release-info)
+      # The workspace may belong to another user than the step's (the clone step's), which git refuses
+      - git config --global --add safe.directory "$${CI_WORKSPACE}"
       # Changelog for the plugin catalog: commit titles since the previous release
       - git fetch --tags --force --unshallow origin || git fetch --tags --force origin
       - PREVIOUS=$(git describe --tags --abbrev=0 "$${CI_COMMIT_TAG}^" 2>/dev/null || true)
