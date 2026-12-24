@@ -192,7 +192,9 @@ namespace Jellyfin.Plugin.GrpcFfmpeg
 
         /// <summary>
         /// Writes the file unless it already has this content. The new file is moved
-        /// into place, so running copies of the old binary are not affected.
+        /// into place, so running copies of the old binary are not affected. Windows does
+        /// not replace a running binary, but lets it be renamed: it is moved aside there,
+        /// under a name of its own, and removed by a later deployment once it has ended.
         /// </summary>
         private static bool WriteIfChanged(string path, byte[] content, UnixFileMode mode = (UnixFileMode)0b111_101_101)
         {
@@ -206,6 +208,11 @@ namespace Jellyfin.Plugin.GrpcFfmpeg
                 }
 
                 return false;
+            }
+
+            if (OperatingSystem.IsWindows())
+            {
+                RemoveReplacedCopies(path);
             }
 
             var temporary = path + ".new";
@@ -229,8 +236,44 @@ namespace Jellyfin.Plugin.GrpcFfmpeg
                 File.SetUnixFileMode(temporary, mode);
             }
 
-            File.Move(temporary, path, overwrite: true);
+            try
+            {
+                File.Move(temporary, path, overwrite: true);
+            }
+            catch (Exception ex) when (OperatingSystem.IsWindows() && ex is IOException or UnauthorizedAccessException)
+            {
+                // In use, e.g. by a running transcode. An earlier copy may still run too,
+                // hence a name that is not taken
+                File.Move(path, path + ".old-" + Guid.NewGuid().ToString("N"));
+                File.Move(temporary, path);
+            }
+
             return true;
+        }
+
+        /// <summary>
+        /// Removes the copies moved aside by earlier deployments that no longer run.
+        /// </summary>
+        private static void RemoveReplacedCopies(string path)
+        {
+            try
+            {
+                foreach (var old in Directory.EnumerateFiles(Path.GetDirectoryName(path)!, Path.GetFileName(path) + ".old*"))
+                {
+                    try
+                    {
+                        File.Delete(old);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        // Still running
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Tried again by the next deployment
+            }
         }
 
         /// <summary>

@@ -7,10 +7,11 @@ using Microsoft.Extensions.Logging;
 namespace Jellyfin.Plugin.GrpcFfmpeg.HardwareClasses
 {
     /// <summary>
-    /// Adds a middleware in front of Jellyfin's that marks streaming requests (/Videos/…,
-    /// /Audio/… with a PlaySessionId: streams, HLS playlists and segments) as belonging to
-    /// their playback session. The session's class is chosen later, when Jellyfin reads the
-    /// transcoding settings, so only authenticated requests get that far.
+    /// Adds a middleware in front of Jellyfin's that marks video streaming requests
+    /// (/Videos/… with a PlaySessionId: streams, HLS playlists and segments) as belonging to
+    /// their playback session. Audio streams (/Audio/…) never use a GPU and keep Jellyfin's
+    /// settings. The session's class is chosen later, when Jellyfin reads the transcoding
+    /// settings, and only for authenticated requests: some of these endpoints need no login.
     /// </summary>
     internal sealed class HardwareClassStartupFilter : IStartupFilter
     {
@@ -36,7 +37,7 @@ namespace Jellyfin.Plugin.GrpcFfmpeg.HardwareClasses
         /// <summary>
         /// Gets the streaming request, or null for other requests.
         /// </summary>
-        public static StreamRequest? ParseStreamRequest(PathString path, IQueryCollection query, SessionClassSelector? selector)
+        public static StreamRequest? ParseStreamRequest(PathString path, IQueryCollection query, SessionClassSelector? selector, Func<bool>? isAuthenticated = null)
         {
             // Query keys are case-insensitive
             var sessionId = query["PlaySessionId"].ToString();
@@ -47,8 +48,7 @@ namespace Jellyfin.Plugin.GrpcFfmpeg.HardwareClasses
 
             // Before UsePathBase, so a base URL may still be in front: …/Videos/{itemId}/…
             var segments = value.Split('/', StringSplitOptions.RemoveEmptyEntries);
-            var index = Array.FindIndex(segments, s =>
-                s.Equals("videos", StringComparison.OrdinalIgnoreCase) || s.Equals("audio", StringComparison.OrdinalIgnoreCase));
+            var index = Array.FindIndex(segments, s => s.Equals("videos", StringComparison.OrdinalIgnoreCase));
             if (index < 0 || index + 1 >= segments.Length)
             {
                 return null;
@@ -61,7 +61,8 @@ namespace Jellyfin.Plugin.GrpcFfmpeg.HardwareClasses
                 Guid.TryParse(segments[index + 1], out var itemId) ? itemId : null,
                 Guid.TryParse(query["MediaSourceId"].ToString(), out var mediaSourceId) ? mediaSourceId : null,
                 codecs,
-                selector);
+                selector,
+                isAuthenticated);
         }
 
         /// <inheritdoc />
@@ -74,7 +75,12 @@ namespace Jellyfin.Plugin.GrpcFfmpeg.HardwareClasses
                     StreamRequest? request = null;
                     try
                     {
-                        request = ParseStreamRequest(context.Request.Path, context.Request.Query, _selector);
+                        request = ParseStreamRequest(
+                            context.Request.Path,
+                            context.Request.Query,
+                            _selector,
+                            // Set by Jellyfin's authentication, further down the pipeline
+                            () => context.User?.Identity?.IsAuthenticated == true);
                         if (request is not null)
                         {
                             HardwareClassDiagnostics.StreamingRequest(context.Request.Path.Value ?? string.Empty);

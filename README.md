@@ -124,9 +124,11 @@ restart), one Jellyfin uses an Intel QSV pool and an NVIDIA NVENC pool at the sa
 behind its own address. Ticking it in the settings page's *Hardware classes* section shows the
 class settings, and an *Intel QSV* and an *NVIDIA NVENC* section in its navigation:
 
-- Each new playback session gets a class when Jellyfin first reads its transcoding settings
-  (after authentication). With the default **Automatic** policy:
-  1. classes whose workers were just found unreachable are skipped,
+- Each new video playback session gets a class when Jellyfin first reads its transcoding
+  settings for an authenticated request. Audio streams never use a GPU and keep Jellyfin's
+  settings. With the default **Automatic** policy:
+  1. classes whose workers were just found unreachable are skipped (with every policy; if
+     none is left, the session uses Jellyfin's own settings until one is back),
   2. of the rest, classes that can decode the video in hardware (by their decoding codecs and
      10-bit settings, e.g. AV1 only on one class) are preferred, if any can,
   3. then the class with the fewest running transcodes per weight (Jellyfin's own transcode

@@ -192,13 +192,20 @@ namespace Jellyfin.Plugin.GrpcFfmpeg
                             .AddConfiguration(startupConfig)
                             .AddInMemoryCollection(new Dictionary<string, string?> { [MediaBrowser.Controller.Extensions.ConfigurationExtensions.FfmpegPathKey] = ffmpegPath })
                             .Build();
-                        return (IMediaEncoder)ActivatorUtilities.CreateInstance(services, encoderType, encoderConfig);
+                        var encoder = (IMediaEncoder)ActivatorUtilities.CreateInstance(services, encoderType, encoderConfig);
+                        HardwareClassContext.RelayActive = true;
+                        return encoder;
                     }
                 }
             }
             catch (Exception ex)
             {
                 logger.LogError(ex, "gRPC-ffmpeg: setup failed, using Jellyfin's own ffmpeg");
+            }
+
+            if (HardwareClassContext.Active)
+            {
+                logger.LogWarning("gRPC-ffmpeg: Jellyfin does not run ffmpeg through the client, so hardware classes are not applied");
             }
 
             return (IMediaEncoder)ActivatorUtilities.CreateInstance(services, encoderType);

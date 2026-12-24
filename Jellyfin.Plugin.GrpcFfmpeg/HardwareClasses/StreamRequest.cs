@@ -4,8 +4,8 @@ namespace Jellyfin.Plugin.GrpcFfmpeg.HardwareClasses
 {
     /// <summary>
     /// A streaming request of a playback session. Its hardware class is chosen when
-    /// Jellyfin first reads the transcoding settings for it (inside the controller, after
-    /// authentication), and then kept for the rest of the request.
+    /// Jellyfin first reads the transcoding settings for it once the request is
+    /// authenticated (inside the controller), and then kept for the rest of the request.
     /// </summary>
     /// <remarks>
     /// The request flows into everything started while it is handled. That includes the
@@ -17,6 +17,7 @@ namespace Jellyfin.Plugin.GrpcFfmpeg.HardwareClasses
     {
         private readonly object _lock = new();
         private readonly SessionClassSelector? _selector;
+        private Func<bool>? _isAuthenticated;
         private bool _resolved;
         private volatile bool _completed;
         private HardwareClassSettings? _class;
@@ -26,8 +27,10 @@ namespace Jellyfin.Plugin.GrpcFfmpeg.HardwareClasses
             Guid? itemId,
             Guid? mediaSourceId,
             IReadOnlyList<string> requestedVideoCodecs,
-            SessionClassSelector? selector)
+            SessionClassSelector? selector,
+            Func<bool>? isAuthenticated = null)
         {
+            _isAuthenticated = isAuthenticated;
             PlaySessionId = playSessionId;
             ItemId = itemId;
             MediaSourceId = mediaSourceId;
@@ -49,7 +52,16 @@ namespace Jellyfin.Plugin.GrpcFfmpeg.HardwareClasses
         /// <summary>
         /// Marks the request as handled.
         /// </summary>
-        public void Complete() => _completed = true;
+        public void Complete()
+        {
+            // Under the lock, so no class is being chosen meanwhile: that reads the request's
+            // HttpContext, which must not be used from here on
+            lock (_lock)
+            {
+                _completed = true;
+                _isAuthenticated = null;
+            }
+        }
 
         /// <summary>
         /// Gets the session's class, choosing it on first use.
@@ -63,11 +75,25 @@ namespace Jellyfin.Plugin.GrpcFfmpeg.HardwareClasses
 
             lock (_lock)
             {
+                if (_completed)
+                {
+                    // Ended while waiting for the lock
+                    return ResolveAfterRequest();
+                }
+
                 if (!_resolved)
                 {
-                    HardwareClassDiagnostics.Resolved();
                     try
                     {
+                        // Some of Jellyfin's streaming endpoints (legacy HLS segments) need no
+                        // login but read the transcoding settings: anyone could create sessions
+                        // there. Not remembered, as the request may be authenticated later on.
+                        if (_isAuthenticated is { } isAuthenticated && !isAuthenticated())
+                        {
+                            return null;
+                        }
+
+                        HardwareClassDiagnostics.Resolved();
                         _class = _selector?.Select(this);
                     }
                     catch (Exception ex)
